@@ -1,17 +1,22 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "@/App";
 import { ErrorBoundary } from "@/components/common/error-boundary";
 import { ThemeProvider } from "@/components/common/theme-provider";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { StarterCheck } from "@/features/foundation/starter-check";
 
 function renderWithProviders(ui: React.ReactElement) {
   return render(<ThemeProvider defaultTheme="light">{ui}</ThemeProvider>);
 }
 
 describe("Hackathon Starter App", () => {
+  beforeEach(() => {
+    window.localStorage.removeItem("hackathon-starter-theme");
+  });
+
   it("uses clean semantic headings without skipped levels", () => {
-    renderWithProviders(<App />);
+    renderWithProviders(<StarterCheck />);
 
     const headings = screen.getAllByRole("heading");
     const levels = headings.map((el) => Number(el.tagName.replace("H", "")));
@@ -19,7 +24,7 @@ describe("Hackathon Starter App", () => {
   });
 
   it("prevents empty submissions and announces validation errors", () => {
-    renderWithProviders(<App />);
+    renderWithProviders(<StarterCheck />);
 
     const input = screen.getByLabelText(/scratch input/i);
     const resetButton = screen.getByRole("button", { name: /reset/i });
@@ -38,7 +43,7 @@ describe("Hackathon Starter App", () => {
   });
 
   it("verifies non-empty input with live status announcement and resets cleanly", () => {
-    renderWithProviders(<App />);
+    renderWithProviders(<StarterCheck />);
 
     const input = screen.getByLabelText(/scratch input/i);
     const resetButton = screen.getByRole("button", { name: /reset/i });

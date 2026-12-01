@@ -9,7 +9,7 @@ import "@/index.css";
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <MotionConfig reducedMotion="user">
-      <ThemeProvider defaultTheme="system">
+      <ThemeProvider defaultTheme="dark">
         <ErrorBoundary>
           <App />
         </ErrorBoundary>
