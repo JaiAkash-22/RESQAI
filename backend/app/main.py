@@ -1,37 +1,50 @@
-from pathlib import Path
-from uuid import UUID, uuid4
+from __future__ import annotations
+
+import logging
+import re
+import uuid
 from functools import lru_cache
+from pathlib import Path
 
 import cv2
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-APP_DIR = Path(__file__).resolve().parent
-BACKEND_DIR = APP_DIR.parent
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
 
-UPLOAD_DIR = BACKEND_DIR / "storage" / "uploads"
-ANNOTATED_DIR = BACKEND_DIR / "storage" / "annotated"
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("RESQAI")
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+UPLOAD_DIR = BASE_DIR / "storage" / "uploads"
+ANNOTATED_DIR = BASE_DIR / "storage" / "annotated"
 
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 ANNOTATED_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_FILE_SIZE = 50 * 1024 * 1024
 
-ALLOWED_FORMATS = {
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".png": "image/png",
-    ".webp": "image/webp",
-    ".mp4": "video/mp4",
-    ".mov": "video/quicktime",
-    ".webm": "video/webm",
+ALLOWED_EXTENSIONS = {
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".mp4",
+    ".mov",
+    ".webm",
 }
 
-MODEL_NAME = "yolo11n.pt"
+IMAGE_EXTENSIONS = {
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+}
 
-# COCO classes relevant to initial disaster assessment.
-RELEVANT_CLASSES = {
+ALLOWED_CLASSES = {
     0: "person",
     1: "bicycle",
     2: "car",
@@ -40,84 +53,36 @@ RELEVANT_CLASSES = {
     7: "truck",
 }
 
+# --------------------------------------------------
+# FASTAPI APPLICATION
+# --------------------------------------------------
+
 app = FastAPI(
-    title="RESQAI API",
-    description="Disaster Intelligence and Emergency Response Platform",
+    title="RESQAI Disaster Intelligence API",
+    description="AI-powered disaster assessment and emergency response prototype.",
     version="0.2.0",
 )
+
+# --------------------------------------------------
+# PRODUCTION CORS CONFIGURATION
+# --------------------------------------------------
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        "https://resqai-ly76xht5m-jaiakash-22.vercel.app",
     ],
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-
-def validate_file_signature(extension: str, header: bytes) -> bool:
-    if extension in {".jpg", ".jpeg"}:
-        return header.startswith(b"\xff\xd8\xff")
-
-    if extension == ".png":
-        return header.startswith(b"\x89PNG\r\n\x1a\n")
-
-    if extension == ".webp":
-        return (
-            header.startswith(b"RIFF")
-            and header[8:12] == b"WEBP"
-        )
-
-    if extension in {".mp4", ".mov"}:
-        return len(header) >= 8 and header[4:8] == b"ftyp"
-
-    if extension == ".webm":
-        return header.startswith(b"\x1a\x45\xdf\xa3")
-
-    return False
-
-
-@lru_cache(maxsize=1)
-def get_yolo_model():
-    try:
-        from ultralytics import YOLO
-    except ImportError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="YOLO dependencies are not installed.",
-        ) from exc
-
-    try:
-        return YOLO(MODEL_NAME)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Could not load YOLO model: {exc}",
-        ) from exc
-
-
-def find_uploaded_file(file_id: str) -> Path:
-    try:
-        validated_id = str(UUID(file_id))
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid file ID.",
-        ) from exc
-
-    for extension in [".jpg", ".jpeg", ".png", ".webp"]:
-        candidate = UPLOAD_DIR / f"{validated_id}{extension}"
-
-        if candidate.is_file():
-            return candidate
-
-    raise HTTPException(
-        status_code=404,
-        detail="Uploaded image not found. Check the file ID.",
-    )
+# --------------------------------------------------
+# HEALTH CHECK
+# --------------------------------------------------
 
 
 @app.get("/")
@@ -130,177 +95,265 @@ async def root():
 
 
 @app.get("/api/v1/health")
-async def health_check():
+async def health():
     return {
+        "success": True,
         "status": "healthy",
-        "service": "RESQAI Backend",
+        "project": "RESQAI",
     }
 
 
 @app.get("/api/v1/system/status")
 async def system_status():
     return {
-        "backend": "online",
-        "upload_service": "ready",
+        "success": True,
+        "api": "online",
         "ai_processing": "YOLO image detection available",
-        "geospatial_engine": "not_configured",
-        "environment": "development",
+        "geospatial": "Not configured",
+        "version": "0.2.0",
     }
 
 
-@app.post("/api/v1/ingestion/upload")
-async def upload_disaster_file(file: UploadFile = File(...)):
-    extension = Path(file.filename or "").suffix.lower()
+# --------------------------------------------------
+# FILE VALIDATION
+# --------------------------------------------------
 
-    if extension not in ALLOWED_FORMATS:
+
+def validate_file_signature(data: bytes, extension: str) -> bool:
+
+    if extension in {".jpg", ".jpeg"}:
+        return data.startswith(b"\xff\xd8\xff")
+
+    if extension == ".png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+
+    if extension == ".webp":
+        return (
+            len(data) >= 12
+            and data[:4] == b"RIFF"
+            and data[8:12] == b"WEBP"
+        )
+
+    if extension == ".mp4":
+        return len(data) >= 12 and data[4:8] == b"ftyp"
+
+    if extension == ".mov":
+        return len(data) >= 12 and data[4:8] == b"ftyp"
+
+    if extension == ".webm":
+        return data.startswith(b"\x1a\x45\xdf\xa3")
+
+    return False
+
+
+def find_uploaded_file(file_id: str) -> Path:
+
+    try:
+        uuid.UUID(file_id)
+    except ValueError:
         raise HTTPException(
-            status_code=415,
+            status_code=400,
+            detail="Invalid file ID.",
+        )
+
+    for extension in IMAGE_EXTENSIONS:
+        path = UPLOAD_DIR / f"{file_id}{extension}"
+
+        if path.exists():
+            return path
+
+    raise HTTPException(
+        status_code=404,
+        detail="Uploaded image not found.",
+    )
+
+
+# --------------------------------------------------
+# IMAGE AND VIDEO INGESTION
+# --------------------------------------------------
+
+
+@app.post("/api/v1/ingestion/upload")
+async def upload_file(file: UploadFile = File(...)):
+
+    filename = Path(file.filename or "").name
+    extension = Path(filename).suffix.lower()
+
+    if extension not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
             detail="Unsupported file format.",
         )
 
-    file_id = str(uuid4())
+    contents = await file.read(MAX_FILE_SIZE + 1)
+
+    if not contents:
+        raise HTTPException(
+            status_code=400,
+            detail="Empty file.",
+        )
+
+    if len(contents) > MAX_FILE_SIZE:
+        raise HTTPException(
+            status_code=413,
+            detail="File exceeds the 50 MB limit.",
+        )
+
+    if not validate_file_signature(contents, extension):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid file signature.",
+        )
+
+    file_id = str(uuid.uuid4())
     destination = UPLOAD_DIR / f"{file_id}{extension}"
 
-    total_size = 0
-    header = bytearray()
-
     try:
-        with destination.open("wb") as output:
-            while True:
-                chunk = await file.read(1024 * 1024)
+        destination.write_bytes(contents)
+    except OSError:
+        logger.exception("File storage failed")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to store uploaded file.",
+        )
 
-                if not chunk:
-                    break
+    return {
+        "success": True,
+        "file_id": file_id,
+        "filename": filename,
+        "format": extension.lstrip("."),
+        "size_bytes": len(contents),
+        "message": "File successfully ingested.",
+        "processing_status": "uploaded_not_processed",
+    }
 
-                total_size += len(chunk)
 
-                if total_size > MAX_FILE_SIZE:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="File exceeds the 50 MB upload limit.",
-                    )
+# --------------------------------------------------
+# YOLO MODEL
+# --------------------------------------------------
 
-                if len(header) < 16:
-                    header.extend(chunk[:16 - len(header)])
 
-                output.write(chunk)
+@lru_cache(maxsize=1)
+def get_yolo_model():
 
-        if not validate_file_signature(extension, bytes(header)):
-            raise HTTPException(
-                status_code=415,
-                detail="File content does not match its extension.",
-            )
+    from ultralytics import YOLO
 
-        return {
-            "success": True,
-            "file_id": file_id,
-            "filename": file.filename,
-            "format": extension.lstrip("."),
-            "size_bytes": total_size,
-            "message": "File successfully ingested.",
-            "processing_status": "uploaded_not_processed",
-        }
+    logger.info("Loading YOLO model...")
 
-    except Exception:
-        destination.unlink(missing_ok=True)
-        raise
+    model = YOLO("yolo11n.pt")
 
-    finally:
-        await file.close()
+    logger.info("YOLO model loaded successfully")
+
+    return model
+
+
+# --------------------------------------------------
+# YOLO IMAGE ANALYSIS
+# --------------------------------------------------
 
 
 @app.post("/api/v1/vision/analyze/{file_id}")
-async def analyze_disaster_image(file_id: str):
+async def analyze_image(file_id: str):
+
     image_path = find_uploaded_file(file_id)
 
     image = cv2.imread(str(image_path))
 
     if image is None:
         raise HTTPException(
-            status_code=422,
-            detail="Image could not be decoded.",
+            status_code=400,
+            detail="Unable to decode image.",
         )
 
     height, width = image.shape[:2]
 
-    model = get_yolo_model()
-
     try:
+        model = get_yolo_model()
+
         results = model.predict(
             source=image,
             conf=0.25,
             imgsz=640,
             verbose=False,
         )
-    except Exception as exc:
+
+    except Exception as error:
+        logger.exception("YOLO inference failed")
+
         raise HTTPException(
             status_code=500,
-            detail=f"Image analysis failed: {exc}",
-        ) from exc
+            detail=f"AI inference failed: {str(error)[:250]}",
+        )
 
-    result = results[0]
     detections = []
+    class_counts = {}
 
-    if result.boxes is not None:
+    for result in results:
+
+        if result.boxes is None:
+            continue
+
         for box in result.boxes:
-            class_id = int(box.cls.item())
 
-            if class_id not in RELEVANT_CLASSES:
+            class_id = int(box.cls[0].item())
+
+            if class_id not in ALLOWED_CLASSES:
                 continue
 
-            confidence = float(box.conf.item())
+            class_name = ALLOWED_CLASSES[class_id]
+            confidence = float(box.conf[0].item())
 
-            x1, y1, x2, y2 = [
-                round(float(value), 2)
-                for value in box.xyxy[0].tolist()
-            ]
+            coordinates = (
+                box.xyxy[0]
+                .cpu()
+                .numpy()
+                .tolist()
+            )
+
+            x1, y1, x2, y2 = coordinates
 
             detections.append({
-                "class": RELEVANT_CLASSES[class_id],
                 "class_id": class_id,
+                "class_name": class_name,
                 "confidence": round(confidence, 4),
-                "bounding_box": {
-                    "x1": x1,
-                    "y1": y1,
-                    "x2": x2,
-                    "y2": y2,
-                },
-                "center": {
-                    "x": round((x1 + x2) / 2, 2),
-                    "y": round((y1 + y2) / 2, 2),
-                },
+                "bbox": [
+                    round(float(x1), 2),
+                    round(float(y1), 2),
+                    round(float(x2), 2),
+                    round(float(y2), 2),
+                ],
+                "center": [
+                    round(float((x1 + x2) / 2), 2),
+                    round(float((y1 + y2) / 2), 2),
+                ],
             })
 
-    annotated_image = result.plot()
+            class_counts[class_name] = (
+                class_counts.get(class_name, 0) + 1
+            )
+
+    annotated = results[0].plot()
 
     annotated_path = ANNOTATED_DIR / f"{file_id}.jpg"
 
-    saved = cv2.imwrite(
+    success = cv2.imwrite(
         str(annotated_path),
-        annotated_image,
+        annotated,
     )
 
-    if not saved:
+    if not success:
         raise HTTPException(
             status_code=500,
-            detail="Could not save annotated image.",
+            detail="Unable to save annotated image.",
         )
-
-    class_counts = {}
-
-    for detection in detections:
-        label = detection["class"]
-        class_counts[label] = class_counts.get(label, 0) + 1
 
     return {
         "success": True,
         "file_id": file_id,
         "analysis_status": "completed",
-        "model": MODEL_NAME,
-        "image_dimensions": {
-            "width": width,
-            "height": height,
-        },
+        "model": "yolo11n.pt",
+        "image_width": width,
+        "image_height": height,
         "total_detections": len(detections),
         "class_counts": class_counts,
         "detections": detections,
@@ -308,26 +361,33 @@ async def analyze_disaster_image(file_id: str):
             f"/api/v1/vision/annotated/{file_id}"
         ),
         "limitations": [
-            "Pretrained COCO model; not disaster-specific.",
-            "Building damage and structural integrity are not assessed.",
-            "Detections are not georeferenced.",
+            "Pretrained COCO model is not disaster-specific.",
+            "Structural building damage assessment is not implemented.",
+            "Verified geographic coordinates are not generated.",
+            "Human verification is required before emergency decisions.",
         ],
     }
 
 
+# --------------------------------------------------
+# ANNOTATED IMAGE DELIVERY
+# --------------------------------------------------
+
+
 @app.get("/api/v1/vision/annotated/{file_id}")
 async def get_annotated_image(file_id: str):
+
     try:
-        validated_id = str(UUID(file_id))
-    except ValueError as exc:
+        uuid.UUID(file_id)
+    except ValueError:
         raise HTTPException(
             status_code=400,
             detail="Invalid file ID.",
-        ) from exc
+        )
 
-    image_path = ANNOTATED_DIR / f"{validated_id}.jpg"
+    image_path = ANNOTATED_DIR / f"{file_id}.jpg"
 
-    if not image_path.is_file():
+    if not image_path.exists():
         raise HTTPException(
             status_code=404,
             detail="Annotated image not found.",
@@ -336,5 +396,4 @@ async def get_annotated_image(file_id: str):
     return FileResponse(
         image_path,
         media_type="image/jpeg",
-        filename=f"resqai-{validated_id}.jpg",
     )
